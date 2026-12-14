@@ -520,7 +520,8 @@ async fn build_sandbox_config(
             match require_policy_capabilities(supported_capabilities, snapshot.policy.as_ref()) {
                 Ok(()) => {
                     let build_inputs =
-                        BuildInputs::new(versions, &sandbox, &snapshot).map(Box::new);
+                        BuildInputs::new(versions, &sandbox, inputs.catalog(), &snapshot)
+                            .map(Box::new);
                     BuiltSandboxConfig::Built(Box::new(inputs), snapshot, build_inputs)
                 }
                 Err(error) => rejected(error),

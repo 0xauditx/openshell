@@ -979,7 +979,7 @@ async fn build_config_bootstrap(
             }
         };
         let build_inputs = (outcome == BootstrapOutcome::Built)
-            .then(|| super::BuildInputs::new(versions, sandbox, &sandbox_config))
+            .then(|| super::BuildInputs::new(versions, sandbox, inputs.catalog(), &sandbox_config))
             .flatten();
         Ok(SessionBootstrap {
             config: SupervisorConfig {

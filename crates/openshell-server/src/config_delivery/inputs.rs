@@ -11,6 +11,7 @@ use super::session::ConfigFingerprint;
 use crate::ServerState;
 use crate::persistence::object_view::{ConfigInputInventoryParams, ObjectVersion};
 use crate::persistence::{ObjectId, ObjectName, ObjectWorkspace, PersistenceError};
+use crate::provider_profile_sources::{CachedProfileVersion, EffectiveProviderProfileCatalog};
 
 // A bounded optimization: larger inventories use the existing full build path.
 const MAX_INPUT_HEADER_BYTES: usize = 1024 * 1024;
@@ -21,7 +22,7 @@ mod tests;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct InputVersions {
     objects: BTreeMap<String, ObjectVersion>,
-    profiles: Vec<String>,
+    profiles: BTreeMap<String, CachedProfileVersion>,
 }
 
 impl InputVersions {
@@ -29,7 +30,7 @@ impl InputVersions {
         state: &ServerState,
         sandbox: &Sandbox,
     ) -> Result<Option<Self>, Status> {
-        let Some(profiles) = state.provider_profile_sources.cached_revisions() else {
+        let Some(profiles) = state.provider_profile_sources.cached_versions() else {
             return Ok(None);
         };
         let params = ConfigInputInventoryParams {
@@ -92,14 +93,23 @@ impl BuildInputs {
     pub(super) fn new(
         versions: Option<InputVersions>,
         sandbox: &Sandbox,
+        catalog: &EffectiveProviderProfileCatalog,
         config: &SandboxConfigSnapshot,
     ) -> Option<Self> {
-        let versions = versions?;
+        let mut versions = versions?;
         if versions.objects.get(sandbox.object_id())?.resource_version
             != sandbox.metadata.as_ref()?.resource_version
         {
             return None;
         }
+        let catalog_profiles = catalog.cached_versions();
+        if !versions.profiles.keys().eq(catalog_profiles.keys()) {
+            return None;
+        }
+        // Bind saved profile markers to the exact cached snapshots used by the
+        // build so mid-build refreshes and rollbacks (A -> B -> A) cannot pair
+        // stale markers with a different built policy.
+        versions.profiles = catalog_profiles.clone();
         Some(Self {
             versions,
             sandbox_spec: sandbox.spec.clone(),
