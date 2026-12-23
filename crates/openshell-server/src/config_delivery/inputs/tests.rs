@@ -10,6 +10,7 @@ use openshell_core::proto::{
 };
 use prost::Message as _;
 
+use super::InventoryCheck::{Changed, Unchanged};
 use super::*;
 use crate::grpc::policy::{build_sandbox_config_snapshot_from_inputs, load_sandbox_config_inputs};
 use crate::grpc::test_support::test_server_state;
@@ -65,8 +66,11 @@ async fn fixture(include_service_endpoints: bool) -> (Arc<ServerState>, Sandbox)
 }
 
 async fn baseline(state: &ServerState, sandbox: &Sandbox) -> BuildInputs {
-    BuildInputs::new(
-        InputVersions::capture(state, sandbox).await.unwrap(),
+    BuildInputs::from_versions(
+        InputVersions::capture(state, sandbox)
+            .await
+            .unwrap()
+            .unwrap(),
         sandbox,
         &EffectiveProviderProfileCatalog::empty_for_test(),
         &SandboxConfigSnapshot::default(),
@@ -78,7 +82,7 @@ async fn baseline(state: &ServerState, sandbox: &Sandbox) -> BuildInputs {
 async fn status_only_updates_refresh_the_header_but_configuration_changes_rebuild() {
     let (state, sandbox) = fixture(false).await;
     let mut inputs = baseline(&state, &sandbox).await;
-    assert!(inputs.unchanged(&state).await.unwrap());
+    assert_eq!(inputs.unchanged(&state).await.unwrap(), Unchanged);
     let original = inputs.versions.clone();
     let mut status_update = sandbox.clone();
     status_update.status.as_mut().unwrap().agent_pod = "running-pod".into();
@@ -95,9 +99,9 @@ async fn status_only_updates_refresh_the_header_but_configuration_changes_rebuil
         .put_scoped_message(&status_update, "")
         .await
         .unwrap();
-    assert!(inputs.unchanged(&state).await.unwrap());
+    assert_eq!(inputs.unchanged(&state).await.unwrap(), Unchanged);
     assert_ne!(inputs.versions, original);
-    assert!(inputs.unchanged(&state).await.unwrap());
+    assert_eq!(inputs.unchanged(&state).await.unwrap(), Unchanged);
     for field in ["spec", "name", "workspace", "admission_instance_id"] {
         let (state, sandbox) = fixture(false).await;
         let mut inputs = baseline(&state, &sandbox).await;
@@ -129,10 +133,14 @@ async fn status_only_updates_refresh_the_header_but_configuration_changes_rebuil
             state.store.delete("sandbox", "sandbox-id").await.unwrap();
         }
         state.store.put_scoped_message(&changed, "").await.unwrap();
-        assert!(!inputs.unchanged(&state).await.unwrap(), "changed {field}");
+        assert_eq!(
+            inputs.unchanged(&state).await.unwrap(),
+            Changed,
+            "changed {field}"
+        );
     }
     state.store.delete("sandbox", "sandbox-id").await.unwrap();
-    assert!(!inputs.unchanged(&state).await.unwrap());
+    assert_eq!(inputs.unchanged(&state).await.unwrap(), Changed);
 }
 
 #[tokio::test]
@@ -154,22 +162,22 @@ async fn capture_does_not_bind_a_new_sandbox_header_to_an_old_payload() {
         .unwrap();
     let new_versions = InputVersions::capture(&state, &sandbox).await.unwrap();
     assert!(
-        BuildInputs::new(
-            new_versions,
+        BuildInputs::from_versions(
+            new_versions.unwrap(),
             &sandbox,
             &catalog,
             &SandboxConfigSnapshot::default()
         )
         .is_none()
     );
-    let mut inputs = BuildInputs::new(
-        old_versions,
+    let mut inputs = BuildInputs::from_versions(
+        old_versions.unwrap(),
         &sandbox,
         &catalog,
         &SandboxConfigSnapshot::default(),
     )
     .unwrap();
-    assert!(!inputs.unchanged(&state).await.unwrap());
+    assert_eq!(inputs.unchanged(&state).await.unwrap(), Changed);
     let new_payload = state
         .store
         .get_message::<Sandbox>("sandbox-id")
@@ -178,8 +186,8 @@ async fn capture_does_not_bind_a_new_sandbox_header_to_an_old_payload() {
         .unwrap();
     let versions = InputVersions::capture(&state, &new_payload).await.unwrap();
     assert!(
-        BuildInputs::new(
-            versions,
+        BuildInputs::from_versions(
+            versions.unwrap(),
             &new_payload,
             &catalog,
             &SandboxConfigSnapshot::default()
@@ -221,9 +229,17 @@ async fn all_durable_dependency_types_detect_create_update_delete_and_name_repla
             .put_scoped(kind, "dependency", name, workspace, scope, b"first", labels)
             .await
             .unwrap();
-        assert!(!absent.unchanged(&state).await.unwrap(), "created {kind}");
+        assert_eq!(
+            absent.unchanged(&state).await.unwrap(),
+            Changed,
+            "created {kind}"
+        );
         let mut created = baseline(&state, &sandbox).await;
-        assert!(created.unchanged(&state).await.unwrap(), "unchanged {kind}");
+        assert_eq!(
+            created.unchanged(&state).await.unwrap(),
+            Unchanged,
+            "unchanged {kind}"
+        );
         state
             .store
             .put_scoped(
@@ -237,10 +253,18 @@ async fn all_durable_dependency_types_detect_create_update_delete_and_name_repla
             )
             .await
             .unwrap();
-        assert!(!created.unchanged(&state).await.unwrap(), "updated {kind}");
+        assert_eq!(
+            created.unchanged(&state).await.unwrap(),
+            Changed,
+            "updated {kind}"
+        );
         let mut updated = baseline(&state, &sandbox).await;
         state.store.delete(kind, "dependency").await.unwrap();
-        assert!(!updated.unchanged(&state).await.unwrap(), "deleted {kind}");
+        assert_eq!(
+            updated.unchanged(&state).await.unwrap(),
+            Changed,
+            "deleted {kind}"
+        );
         state
             .store
             .put_scoped(
@@ -254,8 +278,9 @@ async fn all_durable_dependency_types_detect_create_update_delete_and_name_repla
             )
             .await
             .unwrap();
-        assert!(
-            !updated.unchanged(&state).await.unwrap(),
+        assert_eq!(
+            updated.unchanged(&state).await.unwrap(),
+            Changed,
             "replaced {kind} with same name"
         );
     }
@@ -278,7 +303,7 @@ async fn service_endpoints_are_excluded_when_the_listener_is_disabled() {
         )
         .await
         .unwrap();
-    assert!(inputs.unchanged(&state).await.unwrap());
+    assert_eq!(inputs.unchanged(&state).await.unwrap(), Unchanged);
     state
         .store
         .put_scoped(
@@ -292,13 +317,13 @@ async fn service_endpoints_are_excluded_when_the_listener_is_disabled() {
         )
         .await
         .unwrap();
-    assert!(inputs.unchanged(&state).await.unwrap());
+    assert_eq!(inputs.unchanged(&state).await.unwrap(), Unchanged);
     state
         .store
         .delete("service_endpoint", "endpoint")
         .await
         .unwrap();
-    assert!(inputs.unchanged(&state).await.unwrap());
+    assert_eq!(inputs.unchanged(&state).await.unwrap(), Unchanged);
 }
 
 #[tokio::test]
@@ -328,7 +353,7 @@ async fn policy_status_is_ignored_but_new_latest_revisions_are_detected() {
                 .await
                 .unwrap()
         );
-        assert!(inputs.unchanged(&state).await.unwrap());
+        assert_eq!(inputs.unchanged(&state).await.unwrap(), Unchanged);
     }
     for scope in ["sandbox-id", "__global__"] {
         let mut before = baseline(&state, &sandbox).await;
@@ -344,7 +369,7 @@ async fn policy_status_is_ignored_but_new_latest_revisions_are_detected() {
             )
             .await
             .unwrap();
-        assert!(!before.unchanged(&state).await.unwrap());
+        assert_eq!(before.unchanged(&state).await.unwrap(), Changed);
     }
 }
 
@@ -370,14 +395,14 @@ async fn a_dependency_written_after_capture_invalidates_the_build_baseline() {
         .snapshot_catalog(&state.store, sandbox.object_workspace())
         .await
         .unwrap();
-    let mut inputs = BuildInputs::new(
-        versions,
+    let mut inputs = BuildInputs::from_versions(
+        versions.unwrap(),
         &sandbox,
         &catalog,
         &SandboxConfigSnapshot::default(),
     )
     .unwrap();
-    assert!(!inputs.unchanged(&state).await.unwrap());
+    assert_eq!(inputs.unchanged(&state).await.unwrap(), Changed);
 }
 
 fn external_profile_with_host(id: &str, host: &str) -> ProviderProfile {
@@ -500,8 +525,7 @@ async fn external_profile_rollback_does_not_suppress_policy_rebuild() {
             .refresh_cached(&state.store)
             .await
     );
-    let mut build_inputs =
-        BuildInputs::new(versions, &sandbox, inputs_b.catalog(), &snapshot_b).unwrap();
+    let mut build_inputs = BuildInputs::new(versions, &inputs_b, &snapshot_b).unwrap();
 
     let fresh_a_inputs = load_sandbox_config_inputs(&state, sandbox.clone())
         .await
@@ -513,8 +537,9 @@ async fn external_profile_rollback_does_not_suppress_policy_rebuild() {
         snapshot_a.policy, snapshot_b.policy,
         "rollback must change the effective network policy"
     );
-    assert!(
-        !build_inputs.unchanged(&state).await.unwrap(),
+    assert_eq!(
+        build_inputs.unchanged(&state).await.unwrap(),
+        Changed,
         "rollback back to A must not be suppressed by pre-build A markers"
     );
 
@@ -526,8 +551,9 @@ async fn external_profile_rollback_does_not_suppress_policy_rebuild() {
             .refresh_cached(&state.store)
             .await
     );
-    assert!(
-        !build_inputs.unchanged(&state).await.unwrap(),
+    assert_eq!(
+        build_inputs.unchanged(&state).await.unwrap(),
+        Changed,
         "repeated rev-b after A -> B -> A -> B must not match an older generation"
     );
 }
@@ -559,21 +585,16 @@ async fn cached_profile_noop_refresh_and_mid_build_advance_and_mismatched_catalo
     let steady_snapshot = build_sandbox_config_snapshot_from_inputs(&state, &steady_inputs)
         .await
         .unwrap();
-    let mut steady = BuildInputs::new(
-        steady_versions,
-        &sandbox,
-        steady_inputs.catalog(),
-        &steady_snapshot,
-    )
-    .unwrap();
+    let mut steady = BuildInputs::new(steady_versions, &steady_inputs, &steady_snapshot).unwrap();
     assert!(
         !state
             .provider_profile_sources
             .refresh_cached(&state.store)
             .await
     );
-    assert!(
+    assert_eq!(
         steady.unchanged(&state).await.unwrap(),
+        Unchanged,
         "no-op TTL refresh must keep idle sessions unchanged"
     );
 
@@ -591,10 +612,10 @@ async fn cached_profile_noop_refresh_and_mid_build_advance_and_mismatched_catalo
     let snapshot_b = build_sandbox_config_snapshot_from_inputs(&state, &inputs_b)
         .await
         .unwrap();
-    let mut bound_b =
-        BuildInputs::new(versions.clone(), &sandbox, inputs_b.catalog(), &snapshot_b).unwrap();
-    assert!(
+    let mut bound_b = BuildInputs::new(versions.clone(), &inputs_b, &snapshot_b).unwrap();
+    assert_eq!(
         bound_b.unchanged(&state).await.unwrap(),
+        Unchanged,
         "bound B baseline matches current cache B"
     );
     assert!(
@@ -603,8 +624,9 @@ async fn cached_profile_noop_refresh_and_mid_build_advance_and_mismatched_catalo
             .refresh_cached(&state.store)
             .await
     );
-    assert!(
+    assert_eq!(
         bound_b.unchanged(&state).await.unwrap(),
+        Unchanged,
         "no-op TTL refresh of B keeps bound B baseline unchanged"
     );
     assert!(
@@ -613,12 +635,16 @@ async fn cached_profile_noop_refresh_and_mid_build_advance_and_mismatched_catalo
             .refresh_cached(&state.store)
             .await
     );
-    assert!(
-        !bound_b.unchanged(&state).await.unwrap(),
+    assert_eq!(
+        bound_b.unchanged(&state).await.unwrap(),
+        Changed,
         "advancing cache to C invalidates bound B baseline"
     );
 
     // A catalog whose cached source set disagrees with captured versions is rejected.
     let empty_catalog = EffectiveProviderProfileCatalog::empty_for_test();
-    assert!(BuildInputs::new(versions, &sandbox, &empty_catalog, &snapshot_b).is_none());
+    assert!(
+        BuildInputs::from_versions(versions.unwrap(), &sandbox, &empty_catalog, &snapshot_b)
+            .is_none()
+    );
 }

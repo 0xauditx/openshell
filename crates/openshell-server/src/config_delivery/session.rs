@@ -285,9 +285,7 @@ impl SupervisorSessionRegistry {
     ) -> bool {
         self.with_config_session(sandbox_id, session_id, |session| {
             session.is_some_and(|session| {
-                session.in_flight.is_none()
-                    && session.pending.is_none()
-                    && session.acknowledged.as_ref() == Some(fingerprint)
+                session.is_idle() && session.acknowledged.as_ref() == Some(fingerprint)
             })
         })
         .unwrap_or(false)
@@ -945,7 +943,7 @@ async fn build_config_bootstrap(
 ) -> Result<SessionBootstrap, Status> {
     tokio::time::timeout(CONFIG_BOOTSTRAP_BUILD_TIMEOUT, async {
         let built = async {
-            let versions = super::InputVersions::capture(state, sandbox).await?;
+            let versions = super::capture_for_build(state, sandbox).await;
             let inputs = load_sandbox_config_inputs(state, sandbox.clone()).await?;
             let sandbox_config = build_sandbox_config_snapshot_from_inputs(state, &inputs).await?;
             Ok::<_, Status>((versions, inputs, sandbox_config))
@@ -996,7 +994,7 @@ async fn build_config_bootstrap(
             }
         };
         let build_inputs = (outcome == BootstrapOutcome::Built)
-            .then(|| super::BuildInputs::new(versions, sandbox, inputs.catalog(), &sandbox_config))
+            .then(|| super::BuildInputs::new(versions, &inputs, &sandbox_config))
             .flatten();
         Ok(SessionBootstrap {
             config: SupervisorConfig {

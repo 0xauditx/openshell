@@ -4,9 +4,12 @@
 
 use std::collections::BTreeMap;
 
-use openshell_core::proto::{ObjectMeta, Sandbox, SandboxConfigSnapshot, SandboxSpec};
+use openshell_core::proto::{
+    ObjectMeta, PolicySource, Sandbox, SandboxConfigSnapshot, SandboxSpec,
+};
 use tonic::Status;
 
+use super::SandboxConfigInputs;
 use super::session::ConfigFingerprint;
 use crate::ServerState;
 use crate::persistence::object_view::{ConfigInputInventoryParams, ObjectVersion};
@@ -30,6 +33,10 @@ impl InputVersions {
         state: &ServerState,
         sandbox: &Sandbox,
     ) -> Result<Option<Self>, Status> {
+        if sandbox.parent.is_some() {
+            // A parent can revoke a provider without changing the child's record.
+            return Ok(None);
+        }
         let Some(profiles) = state.provider_profile_sources.cached_versions() else {
             return Ok(None);
         };
@@ -70,6 +77,13 @@ impl InputVersions {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum InventoryCheck {
+    Unchanged,
+    Changed,
+    Unavailable,
+}
+
 #[derive(Clone, Debug)]
 pub struct BuildInputs {
     versions: InputVersions,
@@ -92,15 +106,42 @@ fn admission_instance_id(sandbox: &Sandbox) -> &str {
 impl BuildInputs {
     pub(super) fn new(
         versions: Option<InputVersions>,
+        inputs: &SandboxConfigInputs,
+        config: &SandboxConfigSnapshot,
+    ) -> Option<Self> {
+        let versions = versions?;
+        for entry in inputs.provider_versions() {
+            let (kind, id, version) = entry?;
+            let object = versions.objects.get(id)?;
+            if object.object_type != kind || object.resource_version != version {
+                return None;
+            }
+        }
+        Self::from_versions(versions, inputs.sandbox(), inputs.catalog(), config)
+    }
+
+    fn from_versions(
+        mut versions: InputVersions,
         sandbox: &Sandbox,
         catalog: &EffectiveProviderProfileCatalog,
         config: &SandboxConfigSnapshot,
     ) -> Option<Self> {
-        let mut versions = versions?;
         if versions.objects.get(sandbox.object_id())?.resource_version
             != sandbox.metadata.as_ref()?.resource_version
         {
             return None;
+        }
+        // The global revision read is best effort. Never pin a failed read at zero.
+        if config.policy_source() == PolicySource::Global && config.global_policy_version == 0 {
+            return None;
+        }
+        for route in &config.service_routes {
+            let endpoint = versions.objects.get(&route.endpoint_id)?;
+            if endpoint.object_type != "service_endpoint"
+                || endpoint.resource_version != route.resource_version
+            {
+                return None;
+            }
         }
         let catalog_profiles = catalog.cached_versions();
         if !versions.profiles.keys().eq(catalog_profiles.keys()) {
@@ -121,7 +162,10 @@ impl BuildInputs {
         })
     }
 
-    pub(super) async fn unchanged(&mut self, state: &ServerState) -> Result<bool, Status> {
+    pub(super) async fn unchanged(
+        &mut self,
+        state: &ServerState,
+    ) -> Result<InventoryCheck, Status> {
         let sandbox = Sandbox {
             metadata: Some(ObjectMeta {
                 id: self.sandbox_id.clone(),
@@ -133,23 +177,23 @@ impl BuildInputs {
             ..Default::default()
         };
         let Some(mut current) = InputVersions::capture(state, &sandbox).await? else {
-            return Ok(false);
+            return Ok(InventoryCheck::Unavailable);
         };
         if current == self.versions {
-            return Ok(true);
+            return Ok(InventoryCheck::Unchanged);
         }
         let Some(old_sandbox) = self.versions.objects.get(&self.sandbox_id) else {
-            return Ok(false);
+            return Ok(InventoryCheck::Changed);
         };
         let Some(new_sandbox) = current
             .objects
             .insert(self.sandbox_id.clone(), old_sandbox.clone())
         else {
-            return Ok(false);
+            return Ok(InventoryCheck::Changed);
         };
         // Only read a payload when the sandbox header is the sole difference.
         if current != self.versions {
-            return Ok(false);
+            return Ok(InventoryCheck::Changed);
         }
         let Some(sandbox) = state
             .store
@@ -157,8 +201,11 @@ impl BuildInputs {
             .await
             .map_err(|error| Status::internal(format!("fetch sandbox failed: {error}")))?
         else {
-            return Ok(false);
+            return Ok(InventoryCheck::Changed);
         };
+        if sandbox.parent.is_some() {
+            return Ok(InventoryCheck::Unavailable);
+        }
         if sandbox.metadata.as_ref().map(|meta| meta.resource_version)
             != Some(new_sandbox.resource_version)
             || sandbox.spec != self.sandbox_spec
@@ -166,11 +213,11 @@ impl BuildInputs {
             || sandbox.object_workspace() != self.sandbox_workspace
             || admission_instance_id(&sandbox) != self.admission_instance_id
         {
-            return Ok(false);
+            return Ok(InventoryCheck::Changed);
         }
         self.versions
             .objects
             .insert(self.sandbox_id.clone(), new_sandbox);
-        Ok(true)
+        Ok(InventoryCheck::Unchanged)
     }
 }

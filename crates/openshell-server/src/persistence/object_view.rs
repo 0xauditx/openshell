@@ -374,13 +374,21 @@ macro_rules! implement_view_reads {
     ($store:ty, $db:ty, $byte_length:expr, $sandbox_label_predicate:expr) => {
         impl $store {
             async fn config_input_versions(&self, params: &ConfigInputInventoryParams<'_>) -> PersistenceResult<Vec<ObjectVersion>> {
+                let mut sql = sqlx::QueryBuilder::<$db>::new("");
+                Self::push_config_input_versions(&mut sql, params);
+                self.read_object_versions(&mut sql, &mut 0, params.max_bytes, false).await
+            }
+
+            fn push_config_input_versions(sql: &mut sqlx::QueryBuilder<$db>, params: &ConfigInputInventoryParams<'_>) {
                 let select = object_select(params.max_bytes, false, $byte_length);
-                let mut sql = sqlx::QueryBuilder::<$db>::new("SELECT * FROM (");
+                sql.push("SELECT * FROM (");
                 sql.push(&select).push("object_type = 'sandbox' AND id = ").push_bind(params.sandbox_id);
                 for scope in [params.sandbox_id, params.global_policy_scope] {
                     sql.push(" UNION ALL ").push(&select)
                         .push("object_type = 'sandbox_policy' AND scope = ").push_bind(scope)
-                        .push(" AND version = (SELECT MAX(p.version) FROM objects p WHERE p.object_type = 'sandbox_policy' AND p.scope = o.scope)");
+                        .push(" AND version = (SELECT MAX(p.version) FROM objects p WHERE p.object_type = 'sandbox_policy' AND p.scope = ")
+                        .push_bind(scope)
+                        .push(" AND p.version IS NOT NULL)");
                 }
                 sql.push(" UNION ALL ").push(&select).push("object_type = 'gateway_settings' AND workspace = '' AND name = 'global'");
                 sql.push(" UNION ALL ").push(&select).push("object_type = 'sandbox_settings' AND workspace = ")
@@ -405,7 +413,6 @@ macro_rules! implement_view_reads {
                         .push_bind(params.workspace).push(" AND ").push($sandbox_label_predicate).push_bind(params.sandbox_name);
                 }
                 sql.push(") AS v");
-                self.read_object_versions(&mut sql, &mut 0, params.max_bytes, false).await
             }
 
             async fn object_versions(&self, workspace: &str, types: &[&str], max_bytes: usize) -> PersistenceResult<Vec<ObjectVersion>> {

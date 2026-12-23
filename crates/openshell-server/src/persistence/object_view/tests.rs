@@ -254,6 +254,73 @@ async fn assert_bounded_views(store: &Store) {
 }
 
 #[tokio::test]
+async fn sqlite_config_inventory_uses_covering_index_for_both_latest_policies() {
+    let store = Store::connect("sqlite::memory:").await.unwrap();
+    let Store::Sqlite(sqlite) = &store else {
+        unreachable!()
+    };
+    let params = ConfigInputInventoryParams {
+        sandbox_id: "sandbox-id",
+        sandbox_name: "sandbox",
+        workspace: "team",
+        global_policy_scope: "__global__",
+        providers: &[],
+        include_service_endpoints: false,
+        max_bytes: 64 * 1024,
+    };
+    for (scope, last) in [(params.sandbox_id, 256), (params.global_policy_scope, 17)] {
+        for version in 1..=last {
+            store
+                .put_policy_revision(
+                    &format!("{scope}-{version}"),
+                    scope,
+                    "team",
+                    version,
+                    b"",
+                    "hash",
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let mut sql = sqlx::QueryBuilder::new("EXPLAIN QUERY PLAN ");
+    SqliteStore::push_config_input_versions(&mut sql, &params);
+    let plan: Vec<String> = sql
+        .build()
+        .fetch_all(&sqlite.pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+    let lookups: Vec<_> = plan
+        .iter()
+        .filter(|step| step.contains("SEARCH p "))
+        .collect();
+    assert_eq!(lookups.len(), 2, "{plan:?}");
+    assert!(
+        lookups
+            .iter()
+            .all(|step| step.contains("COVERING INDEX objects_version_uq")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.contains("CORRELATED")),
+        "{plan:?}"
+    );
+
+    let mut ids: Vec<_> = store
+        .config_input_versions(&params)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|object| object.id)
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["__global__-17", "sandbox-id-256"]);
+}
+
+#[tokio::test]
 async fn config_inventory_selects_only_configuration_dependencies() {
     let store = Store::connect("sqlite::memory:").await.unwrap();
     assert_config_inventory(&store).await;
